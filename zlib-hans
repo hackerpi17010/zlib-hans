@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP="$ROOT/build/app/Z-Library"
+
+usage() {
+  cat <<'EOF'
+用法：
+  ./zlib-hans                 启动工作区内的汉化版（沿用软件自身连接设置）
+  ./zlib-hans build           重新生成汉化副本（只写工作区）
+  ./zlib-hans probe           低速探测镜像并缓存最快的几个域名
+  ./zlib-hans clean           卸载本工作区生成的汉化副本（保留账号、令牌与原版）
+  ./zlib-hans --net MODE      current | clearnet | vless | auto | tor（默认 current）
+  ./zlib-hans --lang MODE     auto | zh（默认 auto；zh 强制中文网页子域，部分镜像可能变慢）
+  ./zlib-hans --fast          使用 probe 缓存的候选域名（默认不使用）
+  ./zlib-hans --no-fast       不使用 probe 缓存的候选域名
+  ./zlib-hans --profile DIR   使用独立配置目录（只建议测试用）
+  ./zlib-hans --help
+
+  账号：在 zlib-hans-gui.py 的「账号」页管理；本脚本按 state/accounts.json 里激活的账号启动。
+
+说明：
+  - 不修改 /opt/Z-Library、~/.config/Z-Library、系统代理或 Steam++。
+  - 原版 Z-Library 正在运行时会被拒绝启动，避免多实例争用同一份登录配置。
+  - 加速来自软件自带的直连 / VLESS / Tor；probe 每个镜像只请求 1 次。
+EOF
+}
+
+if [ "${1:-}" = "build" ]; then
+  shift
+  exec node "$ROOT/lib/build.js" "$@"
+fi
+if [ "${1:-}" = "probe" ]; then
+  shift
+  exec node "$ROOT/lib/probe.js" "$@"
+fi
+if [ "${1:-}" = "clean" ]; then
+  shift
+  if pgrep -x Z-Library >/dev/null 2>&1; then
+    echo "检测到 Z-Library 正在运行。请先退出它，再卸载汉化副本。" >&2
+    exit 1
+  fi
+  rm -rf "$ROOT/build"
+  rm -f "$ROOT/state/build.json"
+  echo "已卸载汉化副本：$ROOT/build"
+  echo "账号、测速缓存、原版 Z-Library 均未改动。"
+  exit 0
+fi
+
+net="current"
+lang="auto"
+use_fast=0
+profile=""
+extra=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --net)
+      [ "$#" -ge 2 ] || { echo "缺少 --net 参数" >&2; exit 2; }
+      net="$2"; shift 2 ;;
+    --net=*) net="${1#*=}"; shift ;;
+    --lang)
+      [ "$#" -ge 2 ] || { echo "缺少 --lang 参数" >&2; exit 2; }
+      lang="$2"; shift 2 ;;
+    --lang=*) lang="${1#*=}"; shift ;;
+    --fast) use_fast=1; shift ;;
+    --no-fast) use_fast=0; shift ;;
+    --profile)
+      [ "$#" -ge 2 ] || { echo "缺少 --profile 参数" >&2; exit 2; }
+      profile="$2"; shift 2 ;;
+    --profile=*) profile="${1#*=}"; shift ;;
+    --) shift; extra+=("$@"); break ;;
+    *) extra+=("$1"); shift ;;
+  esac
+done
+
+case "$net" in
+  auto|current|clearnet|vless|tor) ;;
+  *) echo "不支持的 --net：$net" >&2; exit 2 ;;
+esac
+case "$lang" in
+  zh|auto) ;;
+  *) echo "不支持的 --lang：$lang" >&2; exit 2 ;;
+esac
+
+if pgrep -x Z-Library >/dev/null 2>&1; then
+  echo "检测到 Z-Library 正在运行。请先正常退出它，再运行本脚本，避免争用同一份配置。" >&2
+  exit 1
+fi
+
+if [ ! -f "$ROOT/state/build.json" ] || [ ! -x "$APP" ]; then
+  node "$ROOT/lib/build.js"
+fi
+
+if [ "$net" = "current" ]; then
+  unset ZLIB_HANS_NET || true
+else
+  export ZLIB_HANS_NET="$net"
+fi
+
+if [ "$lang" = "zh" ]; then
+  export ZLIB_HANS_SUBDOMAIN="zh"
+else
+  unset ZLIB_HANS_SUBDOMAIN || true
+fi
+
+if [ "$use_fast" -eq 1 ] && [ -f "$ROOT/state/fast-domains.json" ]; then
+  fast_domains="$(node -e '
+    try {
+      const fs = require("fs");
+      const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const age = Date.now() - new Date(data.generatedAt).getTime();
+      if (age >= 0 && age < 7 * 86400000 && Array.isArray(data.domains) && data.domains.length > 0) {
+        process.stdout.write(data.domains.join(","));
+      }
+    } catch {}
+  ' "$ROOT/state/fast-domains.json" 2>/dev/null || true)"
+  if [ -n "$fast_domains" ]; then
+    export ZLIB_HANS_DOMAINS="$fast_domains"
+    echo "已启用测速缓存域名：$fast_domains" >&2
+  fi
+fi
+
+# 启动器“账号”页里选定并激活的账号（令牌只保存在本工作区 state/accounts.json）
+account_info="$(node -e '
+  try {
+    const fs = require("fs");
+    const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const active = (data.accounts || []).find((item) => item.id === data.activeId && item.key);
+    if (active) process.stdout.write(active.id + "\n" + active.key);
+  } catch {}
+' "$ROOT/state/accounts.json" 2>/dev/null || true)"
+if [ -n "$account_info" ]; then
+  export ZLIB_HANS_ACCOUNT_ID="$(printf '%s\n' "$account_info" | sed -n '1p')"
+  export ZLIB_HANS_ACCOUNT_KEY="$(printf '%s\n' "$account_info" | sed -n '2p')"
+  unset ZLIB_HANS_ACCOUNT_EXPORT || true
+else
+  # 没有指定账号时沿用桌面版自身登录，并让桌面版把当前凭据同步给启动器
+  export ZLIB_HANS_ACCOUNT_EXPORT="$ROOT/state/.desktop-account.json"
+fi
+
+args=()
+if [ -n "$profile" ]; then
+  profile="$(realpath -m "$profile")"
+  mkdir -p "$profile/config" "$profile/data" "$profile/cache" "$profile/chromium"
+  export XDG_CONFIG_HOME="$profile/config"
+  export XDG_DATA_HOME="$profile/data"
+  export XDG_CACHE_HOME="$profile/cache"
+  args+=(--user-data-dir="$profile/chromium")
+fi
+if [ "${#extra[@]}" -gt 0 ]; then
+  args+=("${extra[@]}")
+fi
+
+echo "启动汉化版 Z-Library（连接模式：$net；网页语言：$lang）" >&2
+exec "$APP" "${args[@]}"
