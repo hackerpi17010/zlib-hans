@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Z-Library account management for the zlib-hans launcher.
+"""Z-Library account management for the zlib-comb launcher.
 
 Only the login token (remix_userid / remix_userkey) is stored, in
 state/accounts.json (mode 0600).  Passwords are never written to disk.

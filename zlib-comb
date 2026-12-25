@@ -2,27 +2,28 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP="$ROOT/build/app/Z-Library"
+PATCHED="$ROOT/build/app.asar"
 
 usage() {
   cat <<'EOF'
 用法：
-  ./zlib-hans                 启动工作区内的汉化版（沿用软件自身连接设置）
-  ./zlib-hans build           重新生成汉化副本（只写工作区）
-  ./zlib-hans probe           低速探测镜像并缓存最快的几个域名
-  ./zlib-hans clean           卸载本工作区生成的汉化副本（保留账号、令牌与原版）
-  ./zlib-hans --net MODE      current | clearnet | vless | auto | tor（默认 current）
-  ./zlib-hans --lang MODE     auto | zh（默认 auto；zh 强制中文网页子域，部分镜像可能变慢）
-  ./zlib-hans --fast          使用 probe 缓存的候选域名（默认不使用）
-  ./zlib-hans --no-fast       不使用 probe 缓存的候选域名
-  ./zlib-hans --profile DIR   使用独立配置目录（只建议测试用）
-  ./zlib-hans --help
+  ./zlib-comb                 启动工作区内的汉化版（沿用软件自身连接设置）
+  ./zlib-comb build           重新生成汉化副本（只写工作区）
+  ./zlib-comb probe           低速探测镜像并缓存最快的几个域名
+  ./zlib-comb clean           卸载本工作区生成的汉化副本（保留账号、令牌与原版）
+  ./zlib-comb --net MODE      current | clearnet | vless | auto | tor（默认 current）
+  ./zlib-comb --lang MODE     auto | zh（默认 zh；zh 强制中文网页子域）
+  ./zlib-comb --fast          使用 probe 缓存的候选域名（默认不使用）
+  ./zlib-comb --no-fast       不使用 probe 缓存的候选域名
+  ./zlib-comb --profile DIR   使用独立配置目录（只建议测试用）
+  ./zlib-comb --help
 
-  账号：在 zlib-hans-gui.py 的「账号」页管理；本脚本按 state/accounts.json 里激活的账号启动。
+  账号：在 zlib-comb-gui.py 的「账号」页管理；本脚本按 state/accounts.json 里激活的账号启动。
 
 说明：
   - 不修改 /opt/Z-Library、~/.config/Z-Library、系统代理或 Steam++。
   - 原版 Z-Library 正在运行时会被拒绝启动，避免多实例争用同一份登录配置。
+  - 启动时用 bwrap 把 build/app.asar 挂到原版的 app.asar 上，不复制主程序。
   - 加速来自软件自带的直连 / VLESS / Tor；probe 每个镜像只请求 1 次。
 EOF
 }
@@ -49,7 +50,7 @@ if [ "${1:-}" = "clean" ]; then
 fi
 
 net="current"
-lang="auto"
+lang="zh"
 use_fast=0
 profile=""
 extra=()
@@ -90,20 +91,28 @@ if pgrep -x Z-Library >/dev/null 2>&1; then
   exit 1
 fi
 
-if [ ! -f "$ROOT/state/build.json" ] || [ ! -x "$APP" ]; then
+if [ ! -f "$ROOT/state/build.json" ] || [ ! -f "$PATCHED" ]; then
   node "$ROOT/lib/build.js"
 fi
 
+source_dir="$(node -e '
+  try {
+    const data = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    if (data.sourceDir) process.stdout.write(data.sourceDir);
+  } catch {}
+' "$ROOT/state/build.json" 2>/dev/null || true)"
+source_dir="${source_dir:-${ZLIB_COMB_SRC:-/opt/Z-Library}}"
+
 if [ "$net" = "current" ]; then
-  unset ZLIB_HANS_NET || true
+  unset ZLIB_COMB_NET || true
 else
-  export ZLIB_HANS_NET="$net"
+  export ZLIB_COMB_NET="$net"
 fi
 
 if [ "$lang" = "zh" ]; then
-  export ZLIB_HANS_SUBDOMAIN="zh"
+  export ZLIB_COMB_SUBDOMAIN="zh"
 else
-  unset ZLIB_HANS_SUBDOMAIN || true
+  unset ZLIB_COMB_SUBDOMAIN || true
 fi
 
 if [ "$use_fast" -eq 1 ] && [ -f "$ROOT/state/fast-domains.json" ]; then
@@ -118,7 +127,7 @@ if [ "$use_fast" -eq 1 ] && [ -f "$ROOT/state/fast-domains.json" ]; then
     } catch {}
   ' "$ROOT/state/fast-domains.json" 2>/dev/null || true)"
   if [ -n "$fast_domains" ]; then
-    export ZLIB_HANS_DOMAINS="$fast_domains"
+    export ZLIB_COMB_DOMAINS="$fast_domains"
     echo "已启用测速缓存域名：$fast_domains" >&2
   fi
 fi
@@ -133,12 +142,12 @@ account_info="$(node -e '
   } catch {}
 ' "$ROOT/state/accounts.json" 2>/dev/null || true)"
 if [ -n "$account_info" ]; then
-  export ZLIB_HANS_ACCOUNT_ID="$(printf '%s\n' "$account_info" | sed -n '1p')"
-  export ZLIB_HANS_ACCOUNT_KEY="$(printf '%s\n' "$account_info" | sed -n '2p')"
-  unset ZLIB_HANS_ACCOUNT_EXPORT || true
+  export ZLIB_COMB_ACCOUNT_ID="$(printf '%s\n' "$account_info" | sed -n '1p')"
+  export ZLIB_COMB_ACCOUNT_KEY="$(printf '%s\n' "$account_info" | sed -n '2p')"
+  unset ZLIB_COMB_ACCOUNT_EXPORT || true
 else
   # 没有指定账号时沿用桌面版自身登录，并让桌面版把当前凭据同步给启动器
-  export ZLIB_HANS_ACCOUNT_EXPORT="$ROOT/state/.desktop-account.json"
+  export ZLIB_COMB_ACCOUNT_EXPORT="$ROOT/state/.desktop-account.json"
 fi
 
 args=()
@@ -154,5 +163,15 @@ if [ "${#extra[@]}" -gt 0 ]; then
   args+=("${extra[@]}")
 fi
 
+if ! command -v bwrap >/dev/null 2>&1; then
+  echo "缺少 bubblewrap（bwrap），请先安装 bubblewrap。" >&2
+  exit 1
+fi
+if [ ! -f "$PATCHED" ] || [ ! -x "$source_dir/Z-Library" ] || [ ! -f "$source_dir/resources/app.asar" ]; then
+  echo "原版 Z-Library 或汉化补丁不完整，无法启动。" >&2
+  exit 1
+fi
 echo "启动汉化版 Z-Library（连接模式：$net；网页语言：$lang）" >&2
-exec "$APP" "${args[@]}"
+exec bwrap --bind / / --dev /dev --proc /proc \
+  --bind "$PATCHED" "$source_dir/resources/app.asar" \
+  -- "$source_dir/Z-Library" "${args[@]}"
